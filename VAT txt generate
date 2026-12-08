@@ -86,7 +86,7 @@ If t(r, 9) <> "1" Or t(r, 11) <> "1" Then _
     Next r
     If total = 0 Then VX_Stop "Sheet1 沒有交易資料。"
 ' 先在記憶體中排序，各資料夾只使用原有的列位置。
-    For Each nm In folders.Keys
+    For Each nm In folders.keys
         Set bag = folders(nm)
         ordered = True: sequential = True: i = 0
         For Each item In bag
@@ -499,3 +499,4 @@ Private Sub VX_Check(ByVal rg As Range, ByRef data As Variant, ByVal sales As Cu
     Next i
     If x <> sales Or y <> tax Then VX_Stop rg.Parent.Name & " 金額未對平。"
 End Sub
+
