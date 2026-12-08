@@ -16,6 +16,7 @@ Public Sub BuildInvoiceSheets()
     Dim ordered As Boolean, sequential As Boolean, agg As Boolean, enteredWrite As Boolean
     Dim oldEvents As Boolean, oldUpdate As Boolean, locked As Boolean
     Dim ans As VbMsgBoxResult, msg As String
+
 On Error GoTo Failed
     Set wb = ThisWorkbook
     Set s = wb.Worksheets("Sheet1")
@@ -55,9 +56,15 @@ For r = 2 To last
                 If c <> 16 And Len(Trim$(t(r, c))) = 0 Then _
                     VX_Stop "Sheet1 第 " & r & " 列有缺值：" & s.Cells(r, c).Address(False, False)
             Next c
-            code = t(r, 1)
-            If Not VX_Kind(code, t(r, 12)) Then VX_Stop "Sheet1 第 " & r & " 列格式或憑證種類需確認。"
-            If t(r, 9) <> "1" Or t(r, 11) <> "1" Then _
+code = Trim$(t(r, 1))
+            t(r, 1) = code
+            If Not VX_CanAggregateCode(code) And code <> "28" Then _
+                VX_Stop "Sheet1 第 " & r & " 列格式代號未涵蓋：" & code
+' L 欄不比對發票種類白名單，只檢查明確的例外標記。
+            If InStr(t(r, 12), "作廢") > 0 Or InStr(t(r, 12), "折讓") > 0 Or _
+               InStr(t(r, 12), "退回") > 0 Then _
+                VX_Stop "Sheet1 第 " & r & " 列標示作廢、折讓或退回，請確認。"
+If t(r, 9) <> "1" Or t(r, 11) <> "1" Then _
                 VX_Stop "Sheet1 第 " & r & " 列課稅別或扣抵代號需確認。"
             If Not VX_Digits(t(r, 2), 9) Or Not VX_Digits(t(r, 3), 7) Or _
                Not VX_Digits(t(r, 4), 5) Or Not VX_Digits(t(r, 5), 8) Then _
@@ -78,8 +85,8 @@ For r = 2 To last
         End If
     Next r
     If total = 0 Then VX_Stop "Sheet1 沒有交易資料。"
-' Sort in memory first. Keep each folder in its original row slots.
-    For Each nm In folders.keys
+' 先在記憶體中排序，各資料夾只使用原有的列位置。
+    For Each nm In folders.Keys
         Set bag = folders(nm)
         ordered = True: sequential = True: i = 0
         For Each item In bag
@@ -134,7 +141,8 @@ For i = 2 To last
                     Next c
                 End If
             End If
-If code <> "28" And j(r) > 0 And j(r) < 500 And InStr(t(r, 12), "分攤") = 0 Then
+If VX_CanAggregateCode(code) And j(r) > 0 And j(r) < 500 And _
+               InStr(t(r, 12), "分攤") = 0 Then
                 gKey = code & "|" & t(r, 2) & "|" & t(r, 4) & "|" & t(r, 5) & "|" & t(r, 9) & "|" & t(r, 11)
                 If groups.Exists(gKey) Then
                     k = groups(gKey)
@@ -285,7 +293,7 @@ VX_Check f.Range("A2").Resize(n, 16), fin, sh, sj
         Next i
         If k <> bag.Count Then VX_Stop "頁碼展開後筆數不符。"
     Next nm
-' Write Sheet1 only after the new sheets pass all checks.
+' 三張新表核對通過後，才寫回使用者同意改動的來源列。
     ReDim b(1 To 1, 1 To 16)
     For i = 2 To last
         If approved(i) Then
@@ -315,6 +323,7 @@ VX_Check f.Range("A2").Resize(n, 16), fin, sh, sj
     Application.CutCopyMode = False
     Application.EnableEvents = oldEvents: Application.ScreenUpdating = oldUpdate
     locked = False
+    e.Rows(1).Delete
     Debug.Print detail
     MsgBox f.Name & "、" & e.Name & "、" & p.Name & vbCrLf & _
         "來源 " & total & " 筆／輸出 " & n & " 筆；頁碼 " & seg.Count & " 段。" & vbCrLf & _
@@ -333,6 +342,12 @@ Failed:
     If Not f Is Nothing Then msg = msg & vbCrLf & "已建立的輸出尚未驗證，請勿使用。"
     MsgBox msg, vbExclamation, "處理未完成"
 End Sub
+Private Function VX_CanAggregateCode(ByVal code As String) As Boolean
+    Select Case code
+        Case "21", "22", "25"
+            VX_CanAggregateCode = True
+    End Select
+End Function
 Private Sub VX_Stop(ByVal msg As String)
     Err.Raise vbObjectError + 701, "InvoiceExport", msg
 End Sub
@@ -378,21 +393,6 @@ End Function
 Private Function VX_No(ByVal code As String, ByVal s As String) As String
     If code = "22" Then s = Right$(s, 10)
     VX_No = s
-End Function
-Private Function VX_Kind(ByVal code As String, ByVal kind As String) As Boolean
-    If InStr(kind, "作廢") + InStr(kind, "折讓") + InStr(kind, "退回") > 0 Then Exit Function
-    Select Case code
-        Case "21": VX_Kind = (kind = "手開發票" Or InStr(kind, "分攤") > 0)
-        Case "22": VX_Kind = (kind = "台灣鐵路" Or kind = "臺灣鐵路")
-        Case "25"
-            Select Case kind
-                Case "電子發票", "電子發票證明聯", "三收(油單)發票", "手機中華電信"
-                    VX_Kind = True
-                Case Else
-                    VX_Kind = (InStr(kind, "分攤") > 0)
-            End Select
-        Case "28": VX_Kind = (kind = "海關代收憑證")
-    End Select
 End Function
 Private Function VX_Sorted(ByVal bag As Collection, ByRef keys() As String, ByVal reorder As Boolean) As Variant
     Dim a() As Long, work() As Long, i As Long
@@ -499,5 +499,3 @@ Private Sub VX_Check(ByVal rg As Range, ByRef data As Variant, ByVal sales As Cu
     Next i
     If x <> sales Or y <> tax Then VX_Stop rg.Parent.Name & " 金額未對平。"
 End Sub
-
-
