@@ -1,0 +1,503 @@
+Option Explicit
+Public Sub BuildInvoiceSheets()
+    Dim wb As Workbook, s As Worksheet, f As Worksheet, e As Worksheet, p As Worksheet
+    Dim hit As Range, a As Variant, b As Variant, t() As String
+    Dim h() As Currency, j() As Currency, hs() As Currency, js() As Currency
+    Dim pos() As Long, pg() As Long, approved() As Boolean
+    Dim rep() As Long, ct() As Long, fst() As Long, keys() As String
+    Dim folders As Object, groups As Object, ids As Object, pages As Object
+    Dim bag As Collection, folderOrder As New Collection, seg As New Collection, tags As New Collection
+    Dim v As Variant, nm As Variant, item As Variant, ix As Variant
+    Dim fin As Variant, exp As Variant, listing As Variant, wanted() As String
+    Dim r As Long, i As Long, c As Long, q As Long, k As Long, n As Long, total As Long, last As Long
+    Dim used As Long, rank As Long, lo As Long, hi As Long, x As Long, z As Long, segmentsBefore As Long
+    Dim code As String, inv As String, g As String, l As String, gKey As String, buf As String, detail As String
+    Dim sh As Currency, sj As Currency, oh As Currency, oj As Currency
+    Dim ordered As Boolean, sequential As Boolean, agg As Boolean, enteredWrite As Boolean
+    Dim oldEvents As Boolean, oldUpdate As Boolean, locked As Boolean
+    Dim ans As VbMsgBoxResult, msg As String
+On Error GoTo Failed
+    Set wb = ThisWorkbook
+    Set s = wb.Worksheets("Sheet1")
+    Set hit = s.Range("A:P").Find(What:="*", After:=s.Range("A1"), LookIn:=xlFormulas, _
+        LookAt:=xlPart, SearchOrder:=xlByRows, SearchDirection:=xlPrevious, MatchCase:=False, SearchFormat:=False)
+    If hit Is Nothing Then VX_Stop "Sheet1 沒有交易資料。"
+    last = hit.Row
+    If last < 2 Then VX_Stop "Sheet1 沒有交易資料。"
+    a = s.Range("A1:P" & last).Value2
+    v = Split("格式代號|稅籍編號|流水號|年月|買受人統編|銷售人統編|發票號碼|銷售金額|課稅別|營業稅額|扣抵代號|發票種類|總計|發票日期|資料夾|頁碼", "|")
+    For c = 1 To 16
+        If IsError(a(1, c)) Then VX_Stop "Sheet1 表頭有錯誤。"
+        If c <> 16 Or Len(CStr(a(1, c))) > 0 Then
+            If CStr(a(1, c)) <> v(c - 1) Then VX_Stop "Sheet1 表頭不符：" & s.Cells(1, c).Address(False, False)
+        End If
+    Next c
+Set folders = VX_Dict(): Set groups = VX_Dict()
+    Set ids = VX_Dict(): Set pages = VX_Dict()
+    ReDim t(1 To last, 1 To 16)
+    ReDim h(1 To last): ReDim j(1 To last): ReDim hs(1 To last): ReDim js(1 To last)
+    ReDim pos(1 To last): ReDim pg(1 To last): ReDim approved(1 To last)
+    ReDim rep(1 To last): ReDim ct(1 To last): ReDim fst(1 To last): ReDim keys(1 To last)
+For r = 2 To last
+        pos(r) = r
+        If Application.CountA(s.Cells(r, 1).Resize(1, 16)) > 0 Then
+            For c = 1 To 16
+                If IsError(a(r, c)) Then VX_Stop "Sheet1 第 " & r & " 列有儲存格錯誤。"
+                t(r, c) = CStr(a(r, c))
+                If VarType(a(r, c)) <> vbString Then
+                    Select Case c
+                        Case 2, 3, 5, 6, 7, 15
+                            t(r, c) = s.Cells(r, c).Text
+                            If Len(t(r, c)) > 0 And Replace(t(r, c), "#", "") = "" Then _
+                                VX_Stop "Sheet1 第 " & r & " 列識別資料顯示不完整。"
+                    End Select
+                End If
+                If c <> 16 And Len(Trim$(t(r, c))) = 0 Then _
+                    VX_Stop "Sheet1 第 " & r & " 列有缺值：" & s.Cells(r, c).Address(False, False)
+            Next c
+            code = t(r, 1)
+            If Not VX_Kind(code, t(r, 12)) Then VX_Stop "Sheet1 第 " & r & " 列格式或憑證種類需確認。"
+            If t(r, 9) <> "1" Or t(r, 11) <> "1" Then _
+                VX_Stop "Sheet1 第 " & r & " 列課稅別或扣抵代號需確認。"
+            If Not VX_Digits(t(r, 2), 9) Or Not VX_Digits(t(r, 3), 7) Or _
+               Not VX_Digits(t(r, 4), 5) Or Not VX_Digits(t(r, 5), 8) Then _
+                VX_Stop "Sheet1 第 " & r & " 列識別碼或年月不符規格。"
+            If code <> "28" And Not VX_Digits(t(r, 6), 8) Then _
+                VX_Stop "Sheet1 第 " & r & " 列銷售人統編不是 8 碼。"
+            inv = VX_No(code, t(r, 7))
+            If Len(inv) <> IIf(code = "28", 14, 10) Or inv Like "*[!0-9A-Za-z]*" Then _
+                VX_Stop "Sheet1 第 " & r & " 列發票或憑證號碼不符規格。"
+            inv = UCase$(inv)
+            If ids.Exists(inv) Then VX_Stop "疑似重複憑證：Sheet1 第 " & ids(inv) & "、" & r & " 列。"
+            ids.Add inv, r
+            h(r) = VX_Amount(a(r, 8), 12, r, "H")
+            j(r) = VX_Amount(a(r, 10), 10, r, "J")
+            sh = sh + h(r): sj = sj + j(r): total = total + 1
+            keys(r) = Format$(9999999999# - CDbl(j(r)), "0000000000")
+            VX_Add folders, t(r, 15), r
+        End If
+    Next r
+    If total = 0 Then VX_Stop "Sheet1 沒有交易資料。"
+' Sort in memory first. Keep each folder in its original row slots.
+    For Each nm In folders.keys
+        Set bag = folders(nm)
+        ordered = True: sequential = True: i = 0
+        For Each item In bag
+            r = CLng(item): i = i + 1
+            If i > 1 Then
+                If j(r) > j(q) Then ordered = False
+            End If
+            If t(r, 16) <> CStr(i) Then sequential = False
+            q = r
+        Next item
+        If Not ordered Or Not sequential Then
+            ans = MsgBox("資料夾：" & nm & vbCrLf & _
+                "稅額降冪：" & IIf(ordered, "是", "否") & "；頁碼連續：" & IIf(sequential, "是", "否") & vbCrLf & _
+                "【是】套用預設排序／編頁；【否】保留自訂順序及頁碼；【取消】停止。" & vbCrLf & _
+                "若頁碼已對應既有 PDF，請先確認重編不會使兩者不符。", _
+                vbYesNoCancel + vbQuestion + vbDefaultButton2)
+            If ans = vbCancel Then Exit Sub
+            If ans = vbYes Then
+                If s.ProtectContents Then VX_Stop "Sheet1 受保護，不能調整排序或頁碼。"
+                ix = VX_Sorted(bag, keys, Not ordered): i = 0
+                For Each item In bag
+                    i = i + 1: r = CLng(item)
+                    pos(r) = ix(i): pg(r) = i: approved(r) = True
+                Next item
+                detail = detail & nm & "：" & IIf(ordered, "補編頁碼", "重排並編頁") & vbCrLf
+            Else
+                detail = detail & nm & "：保留自訂順序及頁碼" & vbCrLf
+            End If
+        Else
+            detail = detail & nm & "：沿用既有順序及頁碼" & vbCrLf
+        End If
+    Next nm
+For i = 2 To last
+        r = pos(i)
+        code = t(r, 1)
+        If Len(code) > 0 Then
+            If Not approved(i) Then pg(i) = VX_Page(t(r, 16), r)
+            If approved(i) Then
+                If s.Cells(i, 16).HasFormula Or s.Cells(i, 16).MergeCells Then _
+                    VX_Stop "Sheet1 第 " & i & " 列 P 欄有公式或合併儲存格，未覆寫。"
+                If r <> i Then
+                    For c = 1 To 15
+                        If s.Cells(i, c).HasFormula Or s.Cells(i, c).MergeCells Then _
+                            VX_Stop "Sheet1 第 " & i & " 列含公式或合併儲存格，請先確認重排方式。"
+                        Select Case c
+                            Case 2, 3, 5, 6, 7, 15
+                                If VarType(a(r, c)) <> vbString And t(r, c) <> CStr(a(r, c)) Then
+                                    If s.Cells(i, c).NumberFormat <> s.Cells(r, c).NumberFormat Then _
+                                        VX_Stop "Sheet1 第 " & r & " 列的識別資料需先轉成文字，以免重排改變顯示值。"
+                                End If
+                        End Select
+                    Next c
+                End If
+            End If
+If code <> "28" And j(r) > 0 And j(r) < 500 And InStr(t(r, 12), "分攤") = 0 Then
+                gKey = code & "|" & t(r, 2) & "|" & t(r, 4) & "|" & t(r, 5) & "|" & t(r, 9) & "|" & t(r, 11)
+                If groups.Exists(gKey) Then
+                    k = groups(gKey)
+                Else
+                    n = n + 1: k = n: fst(k) = i: groups.Add gKey, k
+                End If
+            Else
+                n = n + 1: k = n: fst(k) = i
+            End If
+            ct(k) = ct(k) + 1: hs(k) = hs(k) + h(r): js(k) = js(k) + j(r)
+            q = rep(k)
+            If q = 0 Then
+                rep(k) = i
+            ElseIf j(r) > j(pos(q)) Then
+                rep(k) = i
+            ElseIf j(r) = j(pos(q)) Then
+                x = StrComp(t(r, 7), t(pos(q), 7), vbBinaryCompare)
+                If x = 0 Then VX_Stop "代表憑證不唯一：Sheet1 第 " & r & "、" & pos(q) & " 列。"
+                If x > 0 Then rep(k) = i
+            End If
+        End If
+    Next i
+Set bag = New Collection
+    For k = 1 To n
+        r = pos(rep(k)): agg = ct(k) > 1
+        Select Case t(r, 1)
+            Case "21": rank = IIf(agg, 1, 0)
+            Case "22": rank = IIf(agg, 3, 2)
+            Case "25": rank = IIf(agg, 5, 4)
+            Case "28": rank = 6
+        End Select
+        keys(k) = CStr(rank) & IIf(agg, t(r, 4), "00000") & Format$(fst(k), "0000000")
+        bag.Add k
+    Next k
+    ix = VX_Sorted(bag, keys, True)
+ReDim fin(1 To n, 1 To 16): ReDim exp(1 To n, 1 To 12): ReDim wanted(1 To n)
+    For i = 1 To n
+        k = ix(i): q = rep(k): r = pos(q): code = t(r, 1)
+        inv = VX_No(code, t(r, 7)): g = t(r, 6): l = Space$(8)
+        For c = 1 To 16: fin(i, c) = a(r, c): Next c
+        fin(i, 2) = t(r, 2): fin(i, 3) = t(r, 3): fin(i, 5) = t(r, 5)
+        fin(i, 6) = inv: fin(i, 7) = g: fin(i, 8) = CDbl(hs(k)): fin(i, 10) = CDbl(js(k))
+        fin(i, 15) = t(r, 15): fin(i, 16) = pg(q)
+        If ct(k) > 1 Then
+            If ct(k) > 9999 Then VX_Stop "Sheet1 第 " & r & " 列所屬組超過 9999 張。"
+            If code = "21" Then code = "26"
+            If code = "22" Then code = "27"
+            fin(i, 7) = ct(k): g = Format$(ct(k), "0000") & Space$(4): l = Space$(6) & "A "
+        ElseIf code = "28" Then
+            g = Space$(4)
+        End If
+        fin(i, 1) = code
+        exp(i, 1) = code: exp(i, 2) = t(r, 2): exp(i, 3) = Format$(i, "0000000")
+        exp(i, 4) = t(r, 4): exp(i, 5) = t(r, 5): exp(i, 6) = inv: exp(i, 7) = g
+        exp(i, 8) = CDbl(hs(k)): exp(i, 9) = t(r, 9): exp(i, 10) = CDbl(js(k))
+        exp(i, 11) = t(r, 11): exp(i, 12) = l
+        If hs(k) > 999999999999# Or js(k) > 9999999999# Then _
+            VX_Stop "Sheet1 第 " & r & " 列所屬輸出金額超長。"
+        wanted(i) = code & t(r, 2) & exp(i, 3) & t(r, 4) & t(r, 5) & g & inv & _
+            Format$(hs(k), "000000000000") & t(r, 9) & Format$(js(k), "0000000000") & t(r, 11) & l
+        If Len(wanted(i)) <> 81 Then VX_Stop "Sheet1 第 " & r & " 列轉檔長度不符。"
+        For c = 1 To 81
+            x = AscW(Mid$(wanted(i), c, 1))
+            If x < 32 Or x > 126 Then VX_Stop "Sheet1 第 " & r & " 列轉檔含非半形 ASCII 字元。"
+        Next c
+        used = used + ct(k): oh = oh + hs(k): oj = oj + js(k)
+        nm = t(r, 15)
+        If Not pages.Exists(nm) Then folderOrder.Add nm
+        VX_Add pages, CStr(nm), pg(q)
+    Next i
+    If used <> total Or oh <> sh Or oj <> sj Then VX_Stop "寫入前筆數或金額未對平。"
+For Each nm In folderOrder
+        Set bag = pages(nm): lo = bag(1): hi = lo: buf = ""
+        segmentsBefore = seg.Count
+        For i = 2 To bag.Count
+            x = bag(i)
+            If x = hi + 1 Then
+                hi = x
+            Else
+                VX_Segment lo, hi, CStr(nm), buf, seg, tags
+                lo = x: hi = x
+            End If
+        Next i
+        VX_Segment lo, hi, CStr(nm), buf, seg, tags
+        seg.Add buf: tags.Add nm
+        detail = detail & nm & "：頁碼 " & (seg.Count - segmentsBefore) & " 段" & vbCrLf
+    Next nm
+    ReDim listing(1 To seg.Count, 1 To 2)
+    For i = 1 To seg.Count: listing(i, 1) = seg(i): listing(i, 2) = tags(i): Next i
+oldEvents = Application.EnableEvents: oldUpdate = Application.ScreenUpdating
+    locked = True: Application.EnableEvents = False: Application.ScreenUpdating = False
+    Set f = VX_Sheet(wb, "完成")
+    If s.Visible = xlSheetVisible Then
+        s.Activate: ordered = ActiveWindow.DisplayGridlines
+        f.Activate: ActiveWindow.DisplayGridlines = ordered
+        f.Tab.ColorIndex = s.Tab.ColorIndex
+    End If
+    For c = 1 To 16
+        z = c
+        If c = 6 Then z = 7
+        If c = 7 Then z = 6
+        s.Cells(1, z).Resize(n + 1, 1).Copy
+        f.Cells(1, c).PasteSpecial xlPasteFormats
+        f.Columns(c).ColumnWidth = s.Columns(z).ColumnWidth
+        f.Columns(c).Hidden = s.Columns(z).Hidden
+    Next c
+    For i = 1 To n + 1: f.Rows(i).RowHeight = s.Rows(i).RowHeight: Next i
+    VX_Header f, 1, "格式代號|稅籍編號|流水號|年月|買受人統編|發票號碼|銷售人統編|銷售金額|課稅別|營業稅額|扣抵代號|發票種類|總計|發票日期|資料夾|頁碼"
+    VX_Write f.Range("A2").Resize(n, 16), fin
+Set e = VX_Sheet(wb, "進項轉檔")
+    VX_Header e, 2, "格式代號|稅籍編號|流水號|年月|買受人統編|發票號碼|銷售人統編|銷售金額|課稅別|營業稅額|扣抵代號|彙總申報|轉檔內容|位元組長度"
+    VX_Write e.Range("A3").Resize(n, 12), exp
+    e.Range("H3").Resize(n, 1).NumberFormat = "000000000000"
+    e.Range("J3").Resize(n, 1).NumberFormat = "0000000000"
+    e.Range("M3").Formula = "=A3&B3&C3&D3&E3&G3&F3&TEXT(H3,""000000000000"")&I3&TEXT(J3,""0000000000"")&K3&L3"
+    e.Range("N3").Formula = "=LENB(M3)"
+    If n > 1 Then e.Range("M3:N" & (n + 2)).FillDown
+    e.Calculate
+    e.Range("A2:N2").Font.Bold = True
+    e.Columns("A:N").AutoFit
+Set p = VX_Sheet(wb, "頁碼")
+    VX_Write p.Range("A1").Resize(seg.Count, 2), listing
+    p.Columns("A:B").AutoFit
+VX_Check f.Range("A2").Resize(n, 16), fin, sh, sj
+    VX_Check e.Range("A3").Resize(n, 12), exp, sh, sj
+    b = e.Range("M3:N" & (n + 2)).Value2
+    For i = 1 To n
+        If IsError(b(i, 1)) Or IsError(b(i, 2)) Then VX_Stop "進項轉檔第 " & (i + 2) & " 列公式有錯。"
+        If CStr(b(i, 1)) <> wanted(i) Or CStr(b(i, 2)) <> "81" Then _
+            VX_Stop "進項轉檔第 " & (i + 2) & " 列內容或長度不符。"
+    Next i
+    b = p.Range("A1").Resize(seg.Count, 2).Value2
+    For Each nm In folderOrder
+        Set bag = pages(nm): k = 0
+        For i = 1 To seg.Count
+            If Not VX_Same(b(i, 2), listing(i, 2)) Then VX_Stop "頁碼資料夾讀回不符。"
+            If StrComp(CStr(b(i, 2)), CStr(nm), vbBinaryCompare) = 0 Then
+                If Not VX_Same(b(i, 1), listing(i, 1)) Or Len(b(i, 1)) > 250 Then VX_Stop "頁碼文字讀回不符。"
+                For Each item In Split(CStr(b(i, 1)), ",")
+                    v = Split(CStr(item), "-")
+                    For q = CLng(v(0)) To CLng(v(UBound(v)))
+                        k = k + 1
+                        If k > bag.Count Then VX_Stop "頁碼展開後筆數過多。"
+                        If q <> bag(k) Then VX_Stop "頁碼展開後順序不符。"
+                    Next q
+                Next item
+            End If
+        Next i
+        If k <> bag.Count Then VX_Stop "頁碼展開後筆數不符。"
+    Next nm
+' Write Sheet1 only after the new sheets pass all checks.
+    ReDim b(1 To 1, 1 To 16)
+    For i = 2 To last
+        If approved(i) Then
+            enteredWrite = True: r = pos(i)
+            If r <> i Then
+                For c = 1 To 15: b(1, c) = a(r, c): Next c
+                b(1, 16) = pg(i)
+                VX_Write s.Cells(i, 1).Resize(1, 16), b
+            ElseIf t(i, 16) <> CStr(pg(i)) Then
+                s.Cells(i, 16).Value2 = pg(i)
+            End If
+        End If
+    Next i
+    If enteredWrite Then
+        b = s.Range("A1:P" & last).Value2
+        For i = 2 To last
+            If approved(i) Then
+                r = pos(i)
+                For c = 1 To 15
+                    If Not VX_Same(b(i, c), a(r, c)) Then VX_Stop "Sheet1 排序後讀回不符，第 " & i & " 列。"
+                Next c
+                If CStr(b(i, 16)) <> CStr(pg(i)) Then VX_Stop "Sheet1 頁碼讀回不符，第 " & i & " 列。"
+            End If
+        Next i
+    End If
+    enteredWrite = False
+    Application.CutCopyMode = False
+    Application.EnableEvents = oldEvents: Application.ScreenUpdating = oldUpdate
+    locked = False
+    Debug.Print detail
+    MsgBox f.Name & "、" & e.Name & "、" & p.Name & vbCrLf & _
+        "來源 " & total & " 筆／輸出 " & n & " 筆；頁碼 " & seg.Count & " 段。" & vbCrLf & _
+        "銷售金額 " & Format$(sh, "#,##0") & "；營業稅額 " & Format$(sj, "#,##0") & vbCrLf & _
+        "兩項差額均為 0；" & n & " 筆通過 81 字元檢查。未送出申報。" & vbCrLf & _
+        Left$(detail, 500), vbInformation
+    Exit Sub
+Failed:
+    msg = Err.Description
+    If locked Then
+        On Error Resume Next
+        Application.CutCopyMode = False
+        Application.EnableEvents = oldEvents: Application.ScreenUpdating = oldUpdate
+    End If
+    If enteredWrite Then msg = msg & vbCrLf & "Sheet1 寫入中斷，請勿儲存測試副本。"
+    If Not f Is Nothing Then msg = msg & vbCrLf & "已建立的輸出尚未驗證，請勿使用。"
+    MsgBox msg, vbExclamation, "處理未完成"
+End Sub
+Private Sub VX_Stop(ByVal msg As String)
+    Err.Raise vbObjectError + 701, "InvoiceExport", msg
+End Sub
+Private Function VX_Dict() As Object
+    Dim d As Object
+    Set d = CreateObject("Scripting.Dictionary")
+    d.CompareMode = vbBinaryCompare
+    Set VX_Dict = d
+End Function
+Private Sub VX_Add(ByVal d As Object, ByVal key As String, ByVal val As Long)
+    Dim b As Collection
+    If d.Exists(key) Then
+        Set b = d(key)
+    Else
+        Set b = New Collection
+        d.Add key, b
+    End If
+    b.Add val
+End Sub
+Private Function VX_Digits(ByVal s As String, ByVal width As Long) As Boolean
+    VX_Digits = Len(s) = width And Not s Like "*[!0-9]*"
+End Function
+Private Function VX_Amount(ByVal v As Variant, ByVal width As Long, ByVal r As Long, ByVal col As String) As Currency
+    Dim d As Double, msg As String
+    msg = "Sheet1 第 " & r & " 列 " & col & " 欄金額不符規格。"
+    If IsEmpty(v) Or VarType(v) = vbBoolean Then VX_Stop msg
+    If VarType(v) = vbString Then
+        If Len(v) = 0 Or Not VX_Digits(CStr(v), Len(v)) Then VX_Stop msg
+    End If
+    If Not IsNumeric(v) Then VX_Stop msg
+    d = CDbl(v)
+    If d < 0 Or d <> Fix(d) Or d >= 10 ^ width Then VX_Stop msg
+    VX_Amount = CCur(d)
+End Function
+Private Function VX_Page(ByVal s As String, ByVal r As Long) As Long
+    If Len(s) = 0 Or Len(s) > 10 Or Not VX_Digits(s, Len(s)) Then GoTo BadPage
+    If CDbl(s) < 1 Or CDbl(s) > 2147483646# Then GoTo BadPage
+    VX_Page = CLng(s)
+    Exit Function
+BadPage:
+    VX_Stop "Sheet1 第 " & r & " 列沒有有效頁碼。"
+End Function
+Private Function VX_No(ByVal code As String, ByVal s As String) As String
+    If code = "22" Then s = Right$(s, 10)
+    VX_No = s
+End Function
+Private Function VX_Kind(ByVal code As String, ByVal kind As String) As Boolean
+    If InStr(kind, "作廢") + InStr(kind, "折讓") + InStr(kind, "退回") > 0 Then Exit Function
+    Select Case code
+        Case "21": VX_Kind = (kind = "手開發票" Or InStr(kind, "分攤") > 0)
+        Case "22": VX_Kind = (kind = "台灣鐵路" Or kind = "臺灣鐵路")
+        Case "25"
+            Select Case kind
+                Case "電子發票", "電子發票證明聯", "三收(油單)發票", "手機中華電信"
+                    VX_Kind = True
+                Case Else
+                    VX_Kind = (InStr(kind, "分攤") > 0)
+            End Select
+        Case "28": VX_Kind = (kind = "海關代收憑證")
+    End Select
+End Function
+Private Function VX_Sorted(ByVal bag As Collection, ByRef keys() As String, ByVal reorder As Boolean) As Variant
+    Dim a() As Long, work() As Long, i As Long
+    ReDim a(1 To bag.Count): ReDim work(1 To bag.Count)
+    For i = 1 To bag.Count: a(i) = bag(i): Next i
+    If reorder Then VX_Merge a, work, keys, 1, bag.Count
+    VX_Sorted = a
+End Function
+Private Sub VX_Merge(ByRef a() As Long, ByRef work() As Long, ByRef keys() As String, ByVal lo As Long, ByVal hi As Long)
+    Dim m As Long, i As Long, j As Long, k As Long, takeLeft As Boolean
+    If lo >= hi Then Exit Sub
+    m = (lo + hi) \ 2
+    VX_Merge a, work, keys, lo, m
+    VX_Merge a, work, keys, m + 1, hi
+    i = lo: j = m + 1
+    For k = lo To hi
+        If i > m Then
+            takeLeft = False
+        ElseIf j > hi Then
+            takeLeft = True
+        Else
+            takeLeft = (StrComp(keys(a(i)), keys(a(j)), vbBinaryCompare) <= 0)
+        End If
+        If takeLeft Then
+            work(k) = a(i): i = i + 1
+        Else
+            work(k) = a(j): j = j + 1
+        End If
+    Next k
+    For k = lo To hi: a(k) = work(k): Next k
+End Sub
+Private Sub VX_Segment(ByVal lo As Long, ByVal hi As Long, ByVal nm As String, _
+        ByRef buf As String, ByVal seg As Collection, ByVal tags As Collection)
+    Dim token As String
+    token = CStr(lo)
+    If lo <> hi Then token = token & "-" & CStr(hi)
+    If Len(buf) > 0 Then
+        If Len(buf) + Len(token) + 1 > 250 Then
+            seg.Add buf: tags.Add nm: buf = ""
+        Else
+            buf = buf & ","
+        End If
+    End If
+    buf = buf & token
+End Sub
+Private Function VX_Sheet(ByVal wb As Workbook, ByVal nm As String) As Worksheet
+    Dim candidate As String, k As Long
+    candidate = nm: k = 1
+    Do While VX_Exists(wb, candidate)
+        If k = 1 Then
+            candidate = nm & "_產出"
+        Else
+            candidate = nm & "_產出" & k
+        End If
+        k = k + 1
+    Loop
+    Set VX_Sheet = wb.Worksheets.Add(After:=wb.Sheets(wb.Sheets.Count))
+    VX_Sheet.Name = candidate
+End Function
+Private Function VX_Exists(ByVal wb As Workbook, ByVal nm As String) As Boolean
+    Dim obj As Object
+    On Error Resume Next
+    Set obj = wb.Sheets(nm)
+    VX_Exists = Not obj Is Nothing
+    On Error GoTo 0
+End Function
+Private Sub VX_Header(ByVal s As Worksheet, ByVal r As Long, ByVal labels As String)
+    Dim a As Variant, b() As Variant, i As Long
+    a = Split(labels, "|")
+    ReDim b(1 To 1, 1 To UBound(a) + 1)
+    For i = 0 To UBound(a): b(1, i + 1) = a(i): Next i
+    s.Cells(r, 1).Resize(1, UBound(a) + 1).Value2 = b
+End Sub
+Private Sub VX_Write(ByVal dest As Range, ByRef data As Variant)
+    Dim b As Variant, i As Long, j As Long
+    b = data
+    For i = 1 To UBound(b, 1)
+        For j = 1 To UBound(b, 2)
+            If VarType(b(i, j)) = vbString Then b(i, j) = "'" & b(i, j)
+        Next j
+    Next i
+    dest.Value2 = b
+End Sub
+Private Function VX_Same(ByVal a As Variant, ByVal b As Variant) As Boolean
+    If IsError(a) Or IsError(b) Then Exit Function
+    If VarType(a) = vbString Or VarType(b) = vbString Then
+        If VarType(a) = vbString And VarType(b) = vbString Then _
+            VX_Same = (StrComp(a, b, vbBinaryCompare) = 0)
+    ElseIf IsEmpty(a) Or IsEmpty(b) Then
+        VX_Same = IsEmpty(a) And IsEmpty(b)
+    Else
+        VX_Same = (a = b)
+    End If
+End Function
+Private Sub VX_Check(ByVal rg As Range, ByRef data As Variant, ByVal sales As Currency, ByVal tax As Currency)
+    Dim b As Variant, i As Long, j As Long, x As Currency, y As Currency
+    b = rg.Value2
+    For i = 1 To UBound(b, 1)
+        For j = 1 To UBound(b, 2)
+            If Not VX_Same(b(i, j), data(i, j)) Then _
+                VX_Stop rg.Parent.Name & " 寫入讀回不符：" & rg.Cells(i, j).Address(False, False)
+        Next j
+        x = x + CCur(b(i, 8)): y = y + CCur(b(i, 10))
+    Next i
+    If x <> sales Or y <> tax Then VX_Stop rg.Parent.Name & " 金額未對平。"
+End Sub
+
+
